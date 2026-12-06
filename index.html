@@ -1,0 +1,1502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Bathygram</title>
+<script type="application/json" id="capture-plan">[
+  {"action":"click","selector":"body","label":"Start Patrol"},
+  {"action":"click","selector":"body","label":"Sonar Ping 1"},
+  {"action":"click","selector":"body","label":"Sonar Ping 2"},
+  {"action":"click","selector":"body","label":"Tactical Sonar"}
+]</script>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #020712;
+  color: #79f2d0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Liberation Sans", sans-serif;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+#c {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  outline: none;
+}
+#hud {
+  position: absolute;
+  top: 8px;
+  left: 10px;
+  right: 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  pointer-events: none;
+  z-index: 10;
+  text-shadow: 0 0 8px rgba(0, 240, 180, 0.45);
+}
+#title {
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 2px;
+  color: #40f2b3;
+}
+#status {
+  font-size: 12px;
+  letter-spacing: 1px;
+  font-weight: 600;
+  color: #a0d8ef;
+  text-align: center;
+  flex: 1;
+  padding: 0 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#score-box {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  color: #5efcc4;
+  white-space: nowrap;
+}
+#gameover-dom {
+  display: none;
+}
+@media (max-width: 600px) {
+  #title { font-size: 11px; letter-spacing: 1px; }
+  #status { font-size: 9px; letter-spacing: 0.5px; }
+  #score-box { font-size: 10px; }
+}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  <div id="title">BATHYGRAM</div>
+  <div id="status">ATTRACT PATROL | READY</div>
+  <div id="score-box">SCORE: <span id="score-val">0</span> | BEST: <span id="best-val">0</span></div>
+  <div id="gameover-dom">MISSION FAILED: Dive past 210m to break torpedo lock</div>
+</div>
+
+<script>
+window.addEventListener('contextmenu', e => e.preventDefault());
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const scoreEl = document.getElementById('score-val');
+const bestEl = document.getElementById('best-val');
+const gameOverDom = document.getElementById('gameover-dom');
+
+const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// Audio Synthesizer (pure WebAudio, started strictly on first user gesture)
+let audioCtx = null;
+let masterGain = null;
+let limiterNode = null;
+let propOsc = null;
+let propGain = null;
+let isAudioRunning = false;
+
+function initAudio() {
+  if (audioCtx) {
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    return;
+  }
+  try {
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new AudioContext();
+
+    // Dynamics compressor to guarantee clean mixing with zero clipping
+    limiterNode = audioCtx.createDynamicsCompressor();
+    limiterNode.threshold.setValueAtTime(-4, audioCtx.currentTime);
+    limiterNode.knee.setValueAtTime(8, audioCtx.currentTime);
+    limiterNode.ratio.setValueAtTime(12, audioCtx.currentTime);
+    limiterNode.attack.setValueAtTime(0.003, audioCtx.currentTime);
+    limiterNode.release.setValueAtTime(0.15, audioCtx.currentTime);
+    limiterNode.connect(audioCtx.destination);
+
+    masterGain = audioCtx.createGain();
+    masterGain.gain.setValueAtTime(0.30, audioCtx.currentTime);
+    masterGain.connect(limiterNode);
+
+    // Ocean sub-bass ambient wash
+    const bufferSize = audioCtx.sampleRate * 2;
+    const noiseBuffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const output = noiseBuffer.getChannelData(0);
+    let lastOut = 0.0;
+    for (let i = 0; i < bufferSize; i += 1) {
+      const white = Math.random() * 2 - 1;
+      output[i] = (lastOut + (0.02 * white)) / 1.02;
+      lastOut = output[i];
+    }
+    const noiseSource = audioCtx.createBufferSource();
+    noiseSource.buffer = noiseBuffer;
+    noiseSource.loop = true;
+    const oceanFilter = audioCtx.createBiquadFilter();
+    oceanFilter.type = 'lowpass';
+    oceanFilter.frequency.setValueAtTime(140, audioCtx.currentTime);
+    const oceanGain = audioCtx.createGain();
+    oceanGain.gain.setValueAtTime(0.16, audioCtx.currentTime);
+    noiseSource.connect(oceanFilter);
+    oceanFilter.connect(oceanGain);
+    oceanGain.connect(masterGain);
+    noiseSource.start();
+
+    // Propeller hum
+    propOsc = audioCtx.createOscillator();
+    propOsc.type = 'triangle';
+    propOsc.frequency.setValueAtTime(36, audioCtx.currentTime);
+    propGain = audioCtx.createGain();
+    propGain.gain.setValueAtTime(0.06, audioCtx.currentTime);
+    propOsc.connect(propGain);
+    propGain.connect(masterGain);
+    propOsc.start();
+    isAudioRunning = true;
+  } catch (err) {}
+}
+
+function playPingSound(freq = 1040, duration = 0.8, gainVal = 0.28) {
+  if (!audioCtx) return;
+  try {
+    const t = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, t);
+    osc.frequency.exponentialRampToValueAtTime(freq * 0.95, t + duration);
+    g.gain.setValueAtTime(gainVal, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + duration);
+    osc.connect(g);
+    g.connect(masterGain);
+    osc.start(t);
+    osc.stop(t + duration);
+  } catch (e) {}
+}
+
+function playResonancePingSound() {
+  if (!audioCtx) return;
+  try {
+    const t = audioCtx.currentTime;
+    const osc1 = audioCtx.createOscillator();
+    const osc2 = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc1.type = 'sine';
+    osc1.frequency.setValueAtTime(1280, t);
+    osc1.frequency.exponentialRampToValueAtTime(1180, t + 1.1);
+    osc2.type = 'sine';
+    osc2.frequency.setValueAtTime(1920, t);
+    osc2.frequency.exponentialRampToValueAtTime(1770, t + 0.9);
+    g.gain.setValueAtTime(0.36, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 1.1);
+    osc1.connect(g);
+    osc2.connect(g);
+    g.connect(masterGain);
+    osc1.start(t);
+    osc2.start(t);
+    osc1.stop(t + 1.1);
+    osc2.stop(t + 1.1);
+  } catch (e) {}
+}
+
+function playEchoSound(delaySec = 0.4, pitchShift = 1.0) {
+  if (!audioCtx) return;
+  setTimeout(() => {
+    if (!audioCtx) return;
+    try {
+      const t = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1040 * pitchShift, t);
+      g.gain.setValueAtTime(0.18, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(t);
+      osc.stop(t + 0.35);
+    } catch (e) {}
+  }, delaySec * 1000);
+}
+
+function playTorpedoLaunchSound(supercav = false) {
+  if (!audioCtx) return;
+  try {
+    const t = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = supercav ? 'triangle' : 'sawtooth';
+    const startFreq = supercav ? 340 : 260;
+    const endFreq = supercav ? 980 : 720;
+    osc.frequency.setValueAtTime(startFreq, t);
+    osc.frequency.exponentialRampToValueAtTime(endFreq, t + 0.5);
+    g.gain.setValueAtTime(supercav ? 0.16 : 0.12, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.5);
+    osc.connect(g);
+    g.connect(masterGain);
+    osc.start(t);
+    osc.stop(t + 0.5);
+  } catch (e) {}
+}
+
+function playExplosionSound() {
+  if (!audioCtx) return;
+  try {
+    const t = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(130, t);
+    osc.frequency.exponentialRampToValueAtTime(22, t + 0.9);
+    g.gain.setValueAtTime(0.38, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.9);
+    osc.connect(g);
+    g.connect(masterGain);
+    osc.start(t);
+    osc.stop(t + 0.9);
+  } catch (e) {}
+}
+
+// RADIX-2 COOLEY-TUKEY FFT & SCROLLING WATERFALL SPECTROGRAM
+const FFT_SIZE = 64;
+const fftRe = new Float32Array(FFT_SIZE);
+const fftIm = new Float32Array(FFT_SIZE);
+const fftMag = new Float32Array(FFT_SIZE / 2);
+
+function fftRadix2(re, im) {
+  const n = re.length;
+  let j = 0;
+  for (let i = 0; i < n - 1; i += 1) {
+    if (i < j) {
+      let tr = re[i]; re[i] = re[j]; re[j] = tr;
+      let ti = im[i]; im[i] = im[j]; im[j] = ti;
+    }
+    let k = n >> 1;
+    while (k <= j) {
+      j -= k;
+      k >>= 1;
+    }
+    j += k;
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const half = len >> 1;
+    const ang = (-2 * Math.PI) / len;
+    const wStepR = Math.cos(ang);
+    const wStepI = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let wr = 1.0;
+      let wi = 0.0;
+      for (let m = 0; m < half; m += 1) {
+        const uR = re[i + m];
+        const uI = im[i + m];
+        const vR = re[i + m + half] * wr - im[i + m + half] * wi;
+        const vI = re[i + m + half] * wi + im[i + m + half] * wr;
+        re[i + m] = uR + vR;
+        im[i + m] = uI + vI;
+        re[i + m + half] = uR - vR;
+        im[i + m + half] = uI - vI;
+        const nwr = wr * wStepR - wi * wStepI;
+        wi = wr * wStepI + wi * wStepR;
+        wr = nwr;
+      }
+    }
+  }
+}
+
+const WF_ROWS = 48;
+const WF_COLS = 32;
+const waterfall = new Float32Array(WF_ROWS * WF_COLS);
+let wfTimer = 0;
+
+function updateWaterfall(dt, pingGain, targetContact, torpActive) {
+  wfTimer += dt;
+  if (wfTimer < 0.05) return;
+  wfTimer = 0;
+
+  for (let r = WF_ROWS - 1; r > 0; r -= 1) {
+    const src = (r - 1) * WF_COLS;
+    const dst = r * WF_COLS;
+    for (let c = 0; c < WF_COLS; c += 1) {
+      waterfall[dst + c] = waterfall[src + c];
+    }
+  }
+
+  for (let i = 0; i < FFT_SIZE; i += 1) {
+    const t = i / FFT_SIZE;
+    let s = 0.08 * (Math.random() * 2 - 1);
+    s += 0.22 * Math.sin(t * 2 * Math.PI * 3);
+    if (pingGain > 0.05) {
+      s += pingGain * 0.95 * Math.sin(t * 2 * Math.PI * 16);
+    }
+    if (targetContact) {
+      s += 0.65 * Math.sin(t * 2 * Math.PI * 18);
+    }
+    if (torpActive) {
+      s += 0.40 * Math.sin(t * 2 * Math.PI * 9);
+    }
+    fftRe[i] = s;
+    fftIm[i] = 0.0;
+  }
+  fftRadix2(fftRe, fftIm);
+
+  for (let c = 0; c < WF_COLS; c += 1) {
+    const mag = Math.sqrt(fftRe[c] * fftRe[c] + fftIm[c] * fftIm[c]) / FFT_SIZE;
+    waterfall[c] = Math.min(1.0, Math.max(0.0, mag * 2.8));
+  }
+}
+
+// OCEAN ACOUSTIC RAY TRACER (UNESCO / Mackenzie sound speed equation)
+const SOFAR_AXIS = 220;
+const DEPTH_MAX = 420;
+
+function soundSpeed(z) {
+  return 1500 + 16.2 * (Math.exp(-z / 65) - 1) + 0.016 * z;
+}
+
+function soundSpeedGrad(z) {
+  return (-16.2 / 65) * Math.exp(-z / 65) + 0.016;
+}
+
+function bathymetry(x) {
+  return 340 + Math.sin(x * 0.003) * 45 + Math.cos(x * 0.007) * 30;
+}
+
+// MONTE CARLO PARTICLE FILTER FOR HOSTILE HUNTER-KILLER AI
+class ParticleFilter {
+  constructor(n = 32) {
+    this.n = n;
+    this.particles = [];
+    for (let i = 0; i < n; i += 1) {
+      this.particles.push({ x: 0, z: 0, w: 1 / n });
+    }
+  }
+  init(cx, cz, radius = 300) {
+    for (let p of this.particles) {
+      const ang = Math.random() * Math.PI * 2;
+      const r = Math.sqrt(Math.random()) * radius;
+      p.x = cx + Math.cos(ang) * r;
+      p.z = cz + Math.sin(ang) * r;
+      p.w = 1 / this.n;
+    }
+  }
+  predict(dt) {
+    for (let p of this.particles) {
+      p.x += (Math.random() - 0.5) * 48 * dt;
+      p.z += (Math.random() - 0.5) * 24 * dt;
+    }
+  }
+  update(measX, measZ, sigmaX = 80, sigmaZ = 40) {
+    let sumW = 0;
+    for (let p of this.particles) {
+      const dx = (p.x - measX) / sigmaX;
+      const dz = (p.z - measZ) / sigmaZ;
+      p.w = Math.exp(-0.5 * (dx * dx + dz * dz));
+      sumW += p.w;
+    }
+    if (sumW > 1e-9) {
+      for (let p of this.particles) p.w /= sumW;
+    } else {
+      for (let p of this.particles) p.w = 1 / this.n;
+    }
+    const newP = [];
+    let c = this.particles[0].w;
+    let i = 0;
+    const step = 1 / this.n;
+    let r = Math.random() * step;
+    for (let m = 0; m < this.n; m += 1) {
+      const u = r + m * step;
+      while (u > c && i < this.n - 1) {
+        i += 1;
+        c += this.particles[i].w;
+      }
+      newP.push({
+        x: this.particles[i].x + (Math.random() - 0.5) * 12,
+        z: this.particles[i].z + (Math.random() - 0.5) * 8,
+        w: 1 / this.n
+      });
+    }
+    this.particles = newP;
+  }
+  getCentroid() {
+    let cx = 0, cz = 0;
+    for (let p of this.particles) { cx += p.x; cz += p.z; }
+    return { x: cx / this.n, z: cz / this.n };
+  }
+  getVariance() {
+    const c = this.getCentroid();
+    let sum = 0;
+    for (let p of this.particles) {
+      sum += (p.x - c.x) ** 2 + (p.z - c.z) ** 2;
+    }
+    return Math.sqrt(sum / this.n);
+  }
+}
+
+// GAME STATE & OBJECTS
+let state = 'attract';
+let score = 0;
+let highScore = 0;
+try {
+  highScore = parseInt(localStorage.getItem('bathygram_hi') || '0', 10);
+  bestEl.textContent = highScore.toString();
+} catch (e) {}
+
+let sector = 1;
+let gameOverTime = 0;
+let gameOverReason = '';
+let screenShake = 0;
+let hitStopTimer = 0;
+let perfectFlashTimer = 0;
+let sectorClearTimer = 0;
+let isPaused = false;
+
+// Submarine
+const player = {
+  x: 200,
+  z: 180,
+  vx: 32,
+  vz: 0,
+  pitch: 0,
+  hull: 3,
+  maxHull: 3,
+  gain: 0,
+  hydrophoneAngle: 0,
+  hydrophoneSlewDir: 1,
+  activePingEnergy: 0,
+  lastPingRays: [],
+  squashX: 1.0,
+  squashZ: 1.0
+};
+
+let isHolding = false;
+let holdStartTime = 0;
+let enemies = [];
+let torpedoes = [];
+let fxParticles = [];
+let ambientRays = [];
+
+function setTacticalStatus(fullText, shortText) {
+  const isNarrow = window.innerWidth < 680;
+  statusEl.textContent = isNarrow ? (shortText || fullText) : fullText;
+}
+
+function spawnSector(sec) {
+  sector = sec;
+  player.x = 100;
+  player.z = 180;
+  player.pitch = 0;
+  torpedoes = [];
+  enemies = [];
+  sectorClearTimer = 0;
+
+  const count = Math.min(3, 1 + Math.floor((sec - 1) * 0.7));
+  for (let i = 0; i < count; i += 1) {
+    const ex = player.x + 440 + i * 340;
+    const ez = 130 + (i % 3) * 95 + Math.random() * 25;
+    const pf = new ParticleFilter(32);
+    pf.init(player.x - 200, player.z, 380);
+    enemies.push({
+      id: i + 1,
+      x: ex,
+      z: ez,
+      vx: -20 - Math.random() * 7,
+      vz: 0,
+      pitch: 0,
+      hull: 1,
+      alive: true,
+      revealed: 0,
+      particleFilter: pf,
+      torpedoCooldown: 4.5 + Math.random() * 3.0,
+      shadowed: false
+    });
+  }
+}
+
+function initAmbientRays() {
+  ambientRays = [];
+  for (let i = 0; i < 20; i += 1) {
+    ambientRays.push({
+      startZ: 70 + (i / 20) * 320,
+      angle: ((i % 5) - 2) * 0.12,
+      progress: Math.random() * 400
+    });
+  }
+}
+initAmbientRays();
+
+function traceRays(startX, startZ, centerAngle, fanSpread, numRays, maxSteps = 130, ds = 6.5) {
+  const rayPaths = [];
+  const halfFan = fanSpread / 2;
+  const stepAngle = numRays > 1 ? fanSpread / (numRays - 1) : 0;
+
+  for (let i = 0; i < numRays; i += 1) {
+    const initAngle = numRays > 1 ? (centerAngle - halfFan + i * stepAngle) : centerAngle;
+    let rx = startX;
+    let rz = startZ;
+    let rTheta = initAngle;
+    let intensity = 1.0;
+    const points = [{ x: rx, z: rz, intensity }];
+
+    for (let step = 0; step < maxSteps; step += 1) {
+      const c = soundSpeed(rz);
+      const grad = soundSpeedGrad(rz);
+
+      rx += Math.cos(rTheta) * ds;
+      rz += Math.sin(rTheta) * ds;
+
+      rTheta += -(1 / c) * grad * Math.cos(rTheta) * ds;
+
+      if (rz <= 4) {
+        rz = 4;
+        rTheta = -rTheta;
+        intensity *= 0.88;
+      }
+
+      const bFloor = bathymetry(rx);
+      if (rz >= bFloor) {
+        rz = bFloor - 2;
+        rTheta = -rTheta + (Math.random() - 0.5) * 0.1;
+        intensity *= 0.72;
+      }
+
+      intensity *= 0.992;
+      points.push({ x: rx, z: rz, intensity });
+
+      if (intensity < 0.05) break;
+    }
+    rayPaths.push(points);
+  }
+  return rayPaths;
+}
+
+// ACTION TRIGGER (Strictly ONE Control: Full-Page Target)
+function onActionPress() {
+  initAudio();
+  const now = performance.now();
+
+  if (state === 'attract') {
+    state = 'play';
+    score = 0;
+    player.hull = 3;
+    spawnSector(1);
+    setTacticalStatus('PATROL ACTIVE | SECTOR 1', 'PATROL SECTOR 1');
+    scoreEl.textContent = '0';
+    gameOverDom.style.display = 'none';
+    return;
+  }
+
+  if (state === 'gameover') {
+    if (now - gameOverTime < 500) return;
+    state = 'play';
+    score = 0;
+    player.hull = 3;
+    spawnSector(1);
+    setTacticalStatus('PATROL ACTIVE | SECTOR 1', 'PATROL SECTOR 1');
+    scoreEl.textContent = '0';
+    gameOverDom.style.display = 'none';
+    return;
+  }
+
+  if (state === 'play') {
+    isHolding = true;
+    holdStartTime = now;
+    player.squashX = 0.88;
+    player.squashZ = 1.14;
+  }
+}
+
+function onActionRelease() {
+  if (state !== 'play' || !isHolding) return;
+  isHolding = false;
+
+  const holdDuration = (performance.now() - holdStartTime) / 1000;
+  const gain = Math.min(1.0, Math.max(0.20, holdDuration / 1.05));
+  player.gain = gain;
+  player.activePingEnergy = 1.0;
+
+  // Rudder turns toward bearing
+  player.pitch = player.hydrophoneAngle;
+  player.squashX = 1.22;
+  player.squashZ = 0.82;
+
+  // RESONANCE BAND CHECK (Golden Sweet Spot between 0.72 and 0.88)
+  const isResonance = (gain >= 0.72 && gain <= 0.88);
+  const isSilentTrim = (gain < 0.38);
+
+  const fanAngle = isResonance ? 1.25 : 1.05;
+  const rayCount = isResonance ? 85 : Math.floor(45 + gain * 30);
+  const maxSteps = isResonance ? 160 : 125;
+  player.lastPingRays = traceRays(player.x + 14, player.z, player.hydrophoneAngle, fanAngle, rayCount, maxSteps, 6.5);
+
+  if (isResonance) {
+    playResonancePingSound();
+    if (!prefersReducedMotion) {
+      perfectFlashTimer = 0.20;
+      screenShake = Math.max(screenShake, 4.0);
+    }
+  } else if (isSilentTrim) {
+    playPingSound(620, 0.4, 0.12);
+  } else {
+    playPingSound(1040 + (gain * 120), 0.7 + gain * 0.4, 0.22 + gain * 0.18);
+    if (!prefersReducedMotion) {
+      screenShake = Math.max(screenShake, 2.5 * gain);
+    }
+  }
+
+  let contactMade = false;
+  let targetSub = null;
+
+  for (let enemy of enemies) {
+    if (!enemy.alive) continue;
+    let hitCount = 0;
+
+    for (let path of player.lastPingRays) {
+      for (let pt of path) {
+        const dx = pt.x - enemy.x;
+        const dz = pt.z - enemy.z;
+        if (dx * dx + dz * dz < 32 * 32) {
+          hitCount += 1;
+          break;
+        }
+      }
+    }
+
+    if (hitCount > 0) {
+      contactMade = true;
+      targetSub = enemy;
+      enemy.revealed = 4.5;
+      const dist = Math.hypot(enemy.x - player.x, enemy.z - player.z);
+      const delay = (2 * dist) / 1480;
+      playEchoSound(delay, isResonance ? 1.2 : 1.05);
+
+      score += (isResonance ? 120 : 50);
+      scoreEl.textContent = score;
+    }
+
+    // Ping alerts enemy AI, unless it was a silent navigation trim!
+    if (!isSilentTrim) {
+      const pingExposure = isResonance ? 60 : (120 / (0.4 + gain * 1.6));
+      enemy.particleFilter.update(player.x, player.z, pingExposure, pingExposure * 0.5);
+    }
+  }
+
+  // WEAPON LAUNCH DECISION:
+  // Short hold (<0.38): Silent rudder/depth trim without weapon release (stealth conservation)
+  // Medium or Resonance: Wire-guided torpedo launch
+  if (!isSilentTrim) {
+    launchTorpedo(player.x, player.z, player.hydrophoneAngle, true, targetSub, isResonance);
+    if (isResonance) {
+      setTacticalStatus('PERFECT RESONANCE PING | SUPERCAV TORPEDO AWAY', 'PERFECT PING | TORP AWAY');
+    } else if (targetSub) {
+      setTacticalStatus('TORPEDO AWAY | WIRE GUIDED TARGET LOCK', 'TORP LOCKED');
+    } else {
+      setTacticalStatus('TORPEDO AWAY | SEARCHING BEARING', 'TORP SEARCHING');
+    }
+  } else {
+    setTacticalStatus('SILENT DEPTH TRIM | STEERING LOCKED', 'SILENT TRIM');
+  }
+}
+
+function launchTorpedo(x, z, angle, isPlayer, target, supercav = false) {
+  playTorpedoLaunchSound(supercav);
+  const baseSpeed = isPlayer ? (supercav ? 125 : 98) : 82;
+  torpedoes.push({
+    x: x + Math.cos(angle) * 18,
+    z: z + Math.sin(angle) * 18,
+    vx: Math.cos(angle) * baseSpeed,
+    vz: Math.sin(angle) * baseSpeed,
+    angle: angle,
+    speed: baseSpeed,
+    isPlayer: isPlayer,
+    supercav: supercav,
+    target: target,
+    life: isPlayer ? 7.5 : 6.8,
+    wireX: x,
+    wireZ: z,
+    trail: []
+  });
+}
+
+function triggerExplosion(x, z, count = 24) {
+  playExplosionSound();
+  hitStopTimer = 0.08;
+  if (!prefersReducedMotion) screenShake = 9.0;
+
+  for (let i = 0; i < count; i += 1) {
+    const ang = Math.random() * Math.PI * 2;
+    const spd = 20 + Math.random() * 70;
+    fxParticles.push({
+      x, z,
+      vx: Math.cos(ang) * spd,
+      vz: Math.sin(ang) * spd - 12,
+      life: 0.8 + Math.random() * 0.6,
+      maxLife: 1.4,
+      size: 2 + Math.random() * 4,
+      color: Math.random() > 0.4 ? '#40f2b3' : '#ffffff'
+    });
+  }
+}
+
+// EVENT LISTENERS (Strictly ONE Control: Unified Window Pointer & Space)
+window.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  onActionPress();
+});
+window.addEventListener('pointerup', e => {
+  e.preventDefault();
+  onActionRelease();
+});
+
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (!e.repeat) onActionPress();
+  }
+});
+window.addEventListener('keyup', e => {
+  if (e.code === 'Space') {
+    e.preventDefault();
+    onActionRelease();
+  }
+});
+
+// Tab visibility handling: pause when hidden
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    isPaused = true;
+    if (audioCtx && audioCtx.state === 'running') audioCtx.suspend();
+  } else {
+    lastTime = performance.now();
+    isPaused = false;
+    if (audioCtx && audioCtx.state === 'suspended' && isAudioRunning) audioCtx.resume();
+  }
+});
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = window.innerWidth * dpr;
+  canvas.height = window.innerHeight * dpr;
+  ctx.resetTransform();
+  ctx.scale(dpr, dpr);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// MAIN SIMULATION LOOP (Fixed-rate delta-time)
+let lastTime = performance.now();
+
+function update(dt) {
+  if (isPaused) return;
+
+  if (hitStopTimer > 0) {
+    hitStopTimer -= dt;
+    return;
+  }
+
+  if (screenShake > 0) {
+    screenShake = Math.max(0, screenShake - dt * 14);
+  }
+
+  if (perfectFlashTimer > 0) {
+    perfectFlashTimer = Math.max(0, perfectFlashTimer - dt);
+  }
+
+  if (player.activePingEnergy > 0) {
+    player.activePingEnergy = Math.max(0, player.activePingEnergy - dt * 0.9);
+  }
+
+  // Squash and stretch spring restoration
+  player.squashX += (1.0 - player.squashX) * dt * 8.0;
+  player.squashZ += (1.0 - player.squashZ) * dt * 8.0;
+
+  if (isHolding && state === 'play') {
+    const elapsed = (performance.now() - holdStartTime) / 1000;
+    player.gain = Math.min(1.0, elapsed / 1.05);
+
+    player.hydrophoneAngle += player.hydrophoneSlewDir * dt * 1.6;
+    if (player.hydrophoneAngle > 0.75) {
+      player.hydrophoneAngle = 0.75;
+      player.hydrophoneSlewDir = -1;
+    } else if (player.hydrophoneAngle < -0.75) {
+      player.hydrophoneAngle = -0.75;
+      player.hydrophoneSlewDir = 1;
+    }
+
+    player.pitch += (player.hydrophoneAngle - player.pitch) * dt * 2.2;
+  }
+
+  if (state === 'play') {
+    const speed = 32;
+    player.vx = Math.cos(player.pitch) * speed;
+    player.vz = Math.sin(player.pitch) * speed;
+    player.x += player.vx * dt;
+    player.z += player.vz * dt;
+
+    if (player.z < 18) {
+      player.z = 18;
+      player.pitch = Math.max(0, player.pitch);
+    }
+    const bFloor = bathymetry(player.x);
+    if (player.z > bFloor - 16) {
+      player.z = bFloor - 16;
+      player.pitch = Math.min(0, player.pitch);
+      player.hull -= dt * 0.6;
+      if (player.hull <= 0) {
+        killPlayer('Crushed against seafloor canyon.');
+      }
+    }
+  } else if (state === 'attract') {
+    player.x += 24 * dt;
+    player.z = 180 + Math.sin(performance.now() * 0.001) * 20;
+    player.pitch = Math.cos(performance.now() * 0.001) * 0.08;
+  }
+
+  for (let i = fxParticles.length - 1; i >= 0; i -= 1) {
+    const p = fxParticles[i];
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.z += p.vz * dt;
+    p.vz += 4 * dt;
+    if (p.life <= 0) fxParticles.splice(i, 1);
+  }
+
+  // ENEMY AI & ANTI-SOFTLOCK LOGIC
+  let livingCount = 0;
+  for (let enemy of enemies) {
+    if (!enemy.alive) continue;
+    livingCount += 1;
+
+    // ANTI-SOFTLOCK PATROL RECOVERY:
+    // If enemy drifts past behind player, turn around and pursue with flank speed!
+    if (enemy.x < player.x - 220) {
+      enemy.vx = 38 + Math.random() * 8;
+      enemy.vz = (player.z - enemy.z) * 0.22;
+    } else if (enemy.x > player.x + 500) {
+      enemy.vx = -24 - Math.random() * 6;
+    }
+
+    enemy.x += enemy.vx * dt;
+    enemy.z += enemy.vz * dt;
+
+    if (enemy.revealed > 0) {
+      enemy.revealed -= dt;
+    }
+
+    enemy.particleFilter.predict(dt);
+
+    // Symmetric acoustic thermocline shadow
+    const inDeepShadow = (enemy.z > 210 && player.z < 85) || (enemy.z < 85 && player.z > 210);
+    enemy.shadowed = inDeepShadow;
+
+    const distToPlayer = Math.hypot(enemy.x - player.x, enemy.z - player.z);
+    if (distToPlayer < 360 && !inDeepShadow) {
+      enemy.particleFilter.update(player.x, player.z, 80, 40);
+    }
+
+    const variance = enemy.particleFilter.getVariance();
+    enemy.torpedoCooldown -= dt;
+
+    if (variance < 65 && distToPlayer < 520 && enemy.torpedoCooldown <= 0 && state === 'play') {
+      enemy.torpedoCooldown = Math.max(3.5, 6.0 - sector * 0.4);
+      const leadAngle = Math.atan2(player.z - enemy.z, player.x - enemy.x);
+      launchTorpedo(enemy.x, enemy.z, leadAngle, false, player);
+      setTacticalStatus('WARNING: INCOMING ENEMY TORPEDO', 'HOSTILE TORPEDO!');
+    }
+  }
+
+  if (state === 'play' && livingCount === 0 && enemies.length > 0) {
+    sectorClearTimer += dt;
+    if (sectorClearTimer > 1.2) {
+      score += 1000;
+      scoreEl.textContent = score;
+      spawnSector(sector + 1);
+      setTacticalStatus('SECTOR CLEARED | NEXT CONTACT ACQUIRED', 'SECTOR CLEARED');
+    }
+  }
+
+  // TORPEDO SIMULATION & THERMOCLINE SHADOW BREAK
+  for (let i = torpedoes.length - 1; i >= 0; i -= 1) {
+    const torp = torpedoes[i];
+    torp.life -= dt;
+
+    // In-flight acoustic seeker
+    if (torp.isPlayer && !torp.target) {
+      for (let enemy of enemies) {
+        if (enemy.alive) {
+          const d = Math.hypot(enemy.x - torp.x, enemy.z - torp.z);
+          if (d < (torp.supercav ? 180 : 140)) {
+            torp.target = enemy;
+            enemy.revealed = 4.0;
+            setTacticalStatus('TORPEDO HOMING SEEKER LOCKED', 'TORP LOCKED');
+            break;
+          }
+        }
+      }
+    }
+
+    // THERMOCLINE EVASION: Target breaks lock by diving into acoustic shadow zone
+    if (torp.target) {
+      const inAcousticShadow = (torp.z > 210 && torp.target.z < 85) || (torp.z < 85 && torp.target.z > 210);
+      if (inAcousticShadow) {
+        torp.target = null;
+        if (!torp.isPlayer) {
+          setTacticalStatus('TORPEDO LOST LOCK IN SHADOW ZONE', 'LOCK BROKEN!');
+        }
+      }
+    }
+
+    if (torp.target) {
+      const tx = torp.target.x;
+      const tz = torp.target.z;
+      const desiredAngle = Math.atan2(tz - torp.z, tx - torp.x);
+      let diff = desiredAngle - torp.angle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      const turnRate = torp.supercav ? 3.4 : 2.8;
+      torp.angle += Math.max(-turnRate * dt, Math.min(turnRate * dt, diff));
+    }
+
+    torp.vx = Math.cos(torp.angle) * torp.speed;
+    torp.vz = Math.sin(torp.angle) * torp.speed;
+    torp.x += torp.vx * dt;
+    torp.z += torp.vz * dt;
+
+    torp.trail.push({ x: torp.x, z: torp.z });
+    if (torp.trail.length > (torp.supercav ? 20 : 14)) torp.trail.shift();
+
+    if (torp.z >= bathymetry(torp.x) || torp.z <= 4 || torp.life <= 0) {
+      triggerExplosion(torp.x, torp.z, 16);
+      torpedoes.splice(i, 1);
+      continue;
+    }
+
+    if (!torp.isPlayer && state === 'play') {
+      const d = Math.hypot(torp.x - player.x, torp.z - player.z);
+      if (d < 22) {
+        triggerExplosion(torp.x, torp.z, 28);
+        torpedoes.splice(i, 1);
+        player.hull -= 1;
+        if (player.hull <= 0) {
+          killPlayer('Torpedo impact breached pressure hull.');
+        } else {
+          setTacticalStatus('HULL BREACH DETECTED! INTEGRITY CRITICAL', 'HULL BREACH!');
+        }
+        continue;
+      }
+    }
+
+    if (torp.isPlayer) {
+      let hit = false;
+      for (let enemy of enemies) {
+        if (!enemy.alive) continue;
+        const d = Math.hypot(torp.x - enemy.x, torp.z - enemy.z);
+        if (d < 26) {
+          hit = true;
+          enemy.alive = false;
+          triggerExplosion(enemy.x, enemy.z, 36);
+          const pts = torp.supercav ? 750 : 500;
+          score += pts;
+          scoreEl.textContent = score;
+          setTacticalStatus(torp.supercav ? 'SUPERCAV TORPEDO DESTROYED HOSTILE' : 'HOSTILE SUBMARINE DESTROYED', 'TARGET SUNK');
+          break;
+        }
+      }
+      if (hit) {
+        torpedoes.splice(i, 1);
+        continue;
+      }
+    }
+  }
+
+  const anyTarget = enemies.some(e => e.revealed > 0);
+  const anyTorp = torpedoes.length > 0;
+  updateWaterfall(dt, player.activePingEnergy, anyTarget, anyTorp);
+}
+
+function killPlayer(reason) {
+  state = 'gameover';
+  gameOverTime = performance.now();
+  gameOverReason = reason;
+  triggerExplosion(player.x, player.z, 40);
+  if (score > highScore) {
+    highScore = score;
+    try {
+      localStorage.setItem('bathygram_hi', highScore.toString());
+      bestEl.textContent = highScore.toString();
+    } catch (e) {}
+  }
+  setTacticalStatus('MISSION TERMINATED | RETRY PATROL', 'MISSION FAILED');
+  gameOverDom.style.display = 'block';
+}
+
+// RENDERING
+function render() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const isNarrow = w < 680;
+
+  ctx.save();
+  if (screenShake > 0 && !prefersReducedMotion) {
+    const sx = (Math.random() - 0.5) * screenShake * 2.5;
+    const sy = (Math.random() - 0.5) * screenShake * 2.5;
+    ctx.translate(sx, sy);
+  }
+
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0.0, '#041026');
+  grad.addColorStop(0.2, '#030d20');
+  grad.addColorStop(0.5, '#020917');
+  grad.addColorStop(1.0, '#01050d');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  const leftMargin = isNarrow ? 48 : 95;
+  const rightMargin = isNarrow ? 72 : 150;
+  const viewW = w - leftMargin - rightMargin;
+  const viewH = h - 40;
+
+  const camX = player.x - viewW * 0.28;
+  const depthScale = viewH / DEPTH_MAX;
+
+  ctx.save();
+  ctx.translate(leftMargin, 20);
+
+  // Thermocline Layer
+  const thermoclineTop = 85 * depthScale;
+  const thermoclineBtm = 210 * depthScale;
+  ctx.fillStyle = 'rgba(0, 210, 160, 0.035)';
+  ctx.fillRect(0, thermoclineTop, viewW, thermoclineBtm - thermoclineTop);
+
+  // SOFAR channel axis
+  const sofarY = SOFAR_AXIS * depthScale;
+  ctx.strokeStyle = 'rgba(64, 242, 179, 0.22)';
+  ctx.setLineDash([6, 6]);
+  ctx.beginPath();
+  ctx.moveTo(0, sofarY);
+  ctx.lineTo(viewW, sofarY);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Bathymetric seafloor
+  ctx.beginPath();
+  ctx.moveTo(0, viewH);
+  for (let vx = 0; vx <= viewW; vx += 8) {
+    const worldX = camX + vx;
+    const worldZ = bathymetry(worldX);
+    const vy = Math.min(viewH, worldZ * depthScale);
+    ctx.lineTo(vx, vy);
+  }
+  ctx.lineTo(viewW, viewH);
+  ctx.closePath();
+  ctx.fillStyle = '#010c14';
+  ctx.fill();
+  ctx.strokeStyle = '#228d70';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Trench cross-hatching
+  ctx.strokeStyle = 'rgba(34, 141, 112, 0.18)';
+  ctx.lineWidth = 1;
+  for (let vx = 0; vx <= viewW; vx += 16) {
+    const worldX = camX + vx;
+    const worldZ = bathymetry(worldX);
+    const vy = worldZ * depthScale;
+    ctx.beginPath();
+    ctx.moveTo(vx, vy);
+    ctx.lineTo(vx - 14, Math.min(viewH, vy + 24));
+    ctx.stroke();
+  }
+
+  // Draw active acoustic rays
+  if (player.lastPingRays.length > 0 && player.activePingEnergy > 0.02) {
+    const alpha = player.activePingEnergy;
+    ctx.lineWidth = 1.0;
+    for (let path of player.lastPingRays) {
+      ctx.beginPath();
+      let started = false;
+      for (let pt of path) {
+        const vx = pt.x - camX;
+        const vy = pt.z * depthScale;
+        if (vx < -20 || vx > viewW + 20) continue;
+        if (!started) {
+          ctx.moveTo(vx, vy);
+          started = true;
+        } else {
+          ctx.lineTo(vx, vy);
+        }
+      }
+      ctx.strokeStyle = `rgba(64, 242, 179, ${(alpha * 0.45).toFixed(3)})`;
+      ctx.stroke();
+    }
+  }
+
+  // Draw Hostile Hunter-Killers
+  for (let enemy of enemies) {
+    if (!enemy.alive) continue;
+    const ex = enemy.x - camX;
+    const ey = enemy.z * depthScale;
+
+    // AI Monte Carlo particle filter dots
+    ctx.fillStyle = 'rgba(255, 120, 60, 0.35)';
+    for (let p of enemy.particleFilter.particles) {
+      const px = p.x - camX;
+      const py = p.z * depthScale;
+      if (px > 0 && px < viewW && py > 0 && py < viewH) {
+        ctx.fillRect(px, py, 1.5, 1.5);
+      }
+    }
+
+    if (ex < -40 || ex > viewW + 40) continue;
+
+    const visibleAlpha = Math.max(0.12, Math.min(1.0, enemy.revealed));
+    ctx.save();
+    ctx.translate(ex, ey);
+    ctx.globalAlpha = visibleAlpha;
+
+    // Enemy Submarine Hull Silhouette
+    ctx.fillStyle = enemy.revealed > 0 ? '#ff4050' : '#44222a';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 16, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ff7777';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Sail
+    ctx.fillRect(-2, -8, 5, 4);
+
+    if (enemy.revealed > 0) {
+      ctx.fillStyle = '#ff6b6b';
+      ctx.font = '9px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('HOSTILE', 0, -12);
+    }
+    ctx.restore();
+  }
+
+  // Draw Torpedoes
+  for (let torp of torpedoes) {
+    const tx = torp.x - camX;
+    const ty = torp.z * depthScale;
+
+    // Wake trail
+    if (torp.trail.length > 1) {
+      ctx.beginPath();
+      for (let i = 0; i < torp.trail.length; i += 1) {
+        const ptx = torp.trail[i].x - camX;
+        const pty = torp.trail[i].z * depthScale;
+        if (i === 0) ctx.moveTo(ptx, pty);
+        else ctx.lineTo(ptx, pty);
+      }
+      ctx.strokeStyle = torp.supercav ? 'rgba(120, 255, 240, 0.65)' : (torp.isPlayer ? 'rgba(64, 242, 179, 0.4)' : 'rgba(255, 80, 80, 0.4)');
+      ctx.lineWidth = torp.supercav ? 2 : 1.2;
+      ctx.stroke();
+    }
+
+    // Torpedo Body
+    ctx.save();
+    ctx.translate(tx, ty);
+    ctx.rotate(torp.angle);
+    ctx.fillStyle = torp.supercav ? '#aaffff' : (torp.isPlayer ? '#40f2b3' : '#ff4444');
+    ctx.fillRect(-4, -1.5, 8, 3);
+    ctx.restore();
+  }
+
+  // Draw Particles
+  for (let p of fxParticles) {
+    const px = p.x - camX;
+    const py = p.z * depthScale;
+    ctx.fillStyle = p.color;
+    ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+    ctx.beginPath();
+    ctx.arc(px, py, p.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1.0;
+
+  // Draw Player Submarine
+  if (state !== 'gameover') {
+    const px = player.x - camX;
+    const py = player.z * depthScale;
+
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.rotate(player.pitch);
+    ctx.scale(player.squashX, player.squashZ);
+
+    // Propeller cavitation wake
+    if (Math.random() > 0.4) {
+      fxParticles.push({
+        x: player.x - 20,
+        z: player.z + (Math.random() - 0.5) * 4,
+        vx: -15 - Math.random() * 10,
+        vz: -2 - Math.random() * 4,
+        life: 0.4,
+        maxLife: 0.4,
+        size: 1.2,
+        color: 'rgba(64, 242, 179, 0.45)'
+      });
+    }
+
+    // Hull
+    ctx.fillStyle = '#06262a';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 18, 7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#40f2b3';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Conning Tower / Sail
+    ctx.fillStyle = '#06262a';
+    ctx.fillRect(-3, -10, 6, 5);
+    ctx.strokeRect(-3, -10, 6, 5);
+
+    // Rudder
+    ctx.beginPath();
+    ctx.moveTo(-16, -5);
+    ctx.lineTo(-20, -7);
+    ctx.lineTo(-20, 7);
+    ctx.lineTo(-16, 5);
+    ctx.stroke();
+
+    ctx.restore();
+
+    // Telemetry & Aiming Arc when Holding
+    ctx.save();
+    if (isHolding && state === 'play') {
+      const arcRadius = 42;
+      const angle = player.hydrophoneAngle;
+
+      // Outer charge arc
+      ctx.beginPath();
+      ctx.arc(px, py, arcRadius, -0.75, 0.75);
+      ctx.strokeStyle = 'rgba(64, 242, 179, 0.25)';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      // Golden Resonance Notch on Arc (0.72 to 0.88 normalized angle range)
+      const notchMin = -0.75 + 1.5 * 0.72;
+      const notchMax = -0.75 + 1.5 * 0.88;
+      ctx.beginPath();
+      ctx.arc(px, py, arcRadius, notchMin, notchMax);
+      ctx.strokeStyle = '#ffcc00';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+
+      // Current charge progress
+      const progressAngle = -0.75 + 1.5 * player.gain;
+      ctx.beginPath();
+      ctx.arc(px, py, arcRadius, -0.75, progressAngle);
+      ctx.strokeStyle = (player.gain >= 0.72 && player.gain <= 0.88) ? '#ffea00' : '#40f2b3';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      // Hydrophone bearing needle
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(px + Math.cos(angle) * (arcRadius + 14), py + Math.sin(angle) * (arcRadius + 14));
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      // Telemetry readout
+      const deg = Math.round((angle * 180) / Math.PI);
+      const gPct = Math.round(player.gain * 100);
+      ctx.font = isNarrow ? '9px monospace' : '10px monospace';
+      ctx.textAlign = 'center';
+      if (player.gain >= 0.72 && player.gain <= 0.88) {
+        ctx.fillStyle = '#ffea00';
+        ctx.fillText(`[ PERFECT RESONANCE ${gPct}% ]`, px, py + 26);
+      } else {
+        ctx.fillStyle = '#79f2d0';
+        ctx.fillText(`BEARING ${deg > 0 ? '+' : ''}${deg}° | GAIN ${gPct}%`, px, py + 26);
+      }
+    } else if (state === 'play') {
+      ctx.fillStyle = 'rgba(121, 242, 208, 0.75)';
+      ctx.font = isNarrow ? '9px monospace' : '10px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('HOLD: AIM & CHARGE', px, py + 24);
+    }
+    ctx.restore();
+  }
+
+  ctx.restore();
+
+  // LEFT HUD: MACKENZIE SOUND VELOCITY PROFILE c(z)
+  ctx.save();
+  ctx.translate(10, 20);
+  const pW = isNarrow ? 34 : 74;
+  ctx.fillStyle = 'rgba(4, 16, 32, 0.75)';
+  ctx.fillRect(0, 0, pW, viewH);
+  ctx.strokeStyle = 'rgba(64, 242, 179, 0.25)';
+  ctx.strokeRect(0, 0, pW, viewH);
+
+  ctx.fillStyle = '#79f2d0';
+  ctx.font = isNarrow ? '7px monospace' : '9px monospace';
+  ctx.fillText(isNarrow ? 'c(z)' : 'c(z) PROFILE', 3, 14);
+
+  ctx.beginPath();
+  ctx.strokeStyle = '#38ef7d';
+  ctx.lineWidth = 1.5;
+  for (let z = 0; z <= DEPTH_MAX; z += 10) {
+    const spd = soundSpeed(z);
+    const sx = 4 + ((spd - 1480) / 45) * (pW - 12);
+    const sy = z * depthScale;
+    if (z === 0) ctx.moveTo(sx, sy);
+    else ctx.lineTo(sx, sy);
+  }
+  ctx.stroke();
+
+  const sofarHudY = SOFAR_AXIS * depthScale;
+  ctx.fillStyle = '#ffaa3c';
+  if (!isNarrow) ctx.fillText('SOFAR', 4, sofarHudY - 4);
+  ctx.strokeStyle = '#ffaa3c';
+  ctx.beginPath();
+  ctx.moveTo(2, sofarHudY);
+  ctx.lineTo(pW - 2, sofarHudY);
+  ctx.stroke();
+
+  const subDepthY = Math.min(viewH - 4, player.z * depthScale);
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.moveTo(pW - 2, subDepthY);
+  ctx.lineTo(pW - 7, subDepthY - 3);
+  ctx.lineTo(pW - 7, subDepthY + 3);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // RIGHT HUD: RADIX-2 FFT WATERFALL SPECTROGRAM
+  const wfW = isNarrow ? 58 : rightMargin - 20;
+  const wfX = w - wfW - 10;
+  const wfH = Math.min(260, viewH);
+
+  ctx.save();
+  ctx.translate(wfX, 20);
+  ctx.fillStyle = 'rgba(2, 8, 18, 0.85)';
+  ctx.fillRect(0, 0, wfW, wfH);
+  ctx.strokeStyle = 'rgba(64, 242, 179, 0.25)';
+  ctx.strokeRect(0, 0, wfW, wfH);
+
+  ctx.fillStyle = '#79f2d0';
+  ctx.font = isNarrow ? '7px monospace' : '9px monospace';
+  ctx.fillText(isNarrow ? 'FFT' : 'FFT WATERFALL', 4, 14);
+
+  const rowH = (wfH - 22) / WF_ROWS;
+  const colW = wfW / WF_COLS;
+  for (let r = 0; r < WF_ROWS; r += 1) {
+    const ry = 20 + r * rowH;
+    for (let c = 0; c < WF_COLS; c += 1) {
+      const val = waterfall[r * WF_COLS + c];
+      if (val > 0.05) {
+        const g = Math.floor(val * 240);
+        const b = Math.floor(120 + val * 135);
+        ctx.fillStyle = `rgb(${Math.floor(val * 50)}, ${g}, ${b})`;
+        ctx.fillRect(c * colW, ry, colW + 0.5, rowH + 0.5);
+      }
+    }
+  }
+
+  ctx.fillStyle = 'rgba(121, 242, 208, 0.6)';
+  ctx.font = '8px monospace';
+  ctx.fillText('0Hz', 2, wfH - 3);
+  ctx.fillText('2k', wfW - 14, wfH - 3);
+  ctx.restore();
+
+  // PERFECT RESONANCE SCREEN FLASH
+  if (perfectFlashTimer > 0 && !prefersReducedMotion) {
+    ctx.save();
+    ctx.fillStyle = `rgba(120, 255, 230, ${(perfectFlashTimer * 1.5).toFixed(3)})`;
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+  }
+
+  // FIRST SCREEN / ATTRACT & GAME OVER OVERLAYS
+  if (state === 'attract') {
+    ctx.save();
+    ctx.textAlign = 'center';
+
+    // Title silhouette
+    ctx.fillStyle = '#40f2b3';
+    ctx.font = isNarrow ? 'bold 24px monospace' : 'bold 36px monospace';
+    ctx.fillText('BATHYGRAM', w / 2, h / 2 - 20);
+
+    // Crisp prompt: at most four words ("tap or Space"), drawn into the game
+    ctx.fillStyle = '#ffffff';
+    ctx.font = isNarrow ? '14px monospace' : '16px monospace';
+    ctx.fillText('tap or Space', w / 2, h / 2 + 18);
+
+    ctx.fillStyle = '#a0d8ef';
+    ctx.font = isNarrow ? '10px monospace' : '12px monospace';
+    ctx.fillText('Acoustic Sonar Duel', w / 2, h / 2 + 42);
+    ctx.restore();
+  } else if (state === 'gameover') {
+    ctx.save();
+    ctx.fillStyle = 'rgba(16, 2, 6, 0.92)';
+    const boxW = Math.min(440, w - 30);
+    const boxH = 195;
+    const boxX = (w - boxW) / 2;
+    const boxY = (h - boxH) / 2;
+    ctx.fillRect(boxX, boxY, boxW, boxH);
+    ctx.strokeStyle = '#ff4444';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(boxX, boxY, boxW, boxH);
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff5252';
+    ctx.font = isNarrow ? 'bold 18px monospace' : 'bold 22px monospace';
+    ctx.fillText('MISSION FAILED', w / 2, boxY + 34);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = isNarrow ? '12px sans-serif' : '13px sans-serif';
+    ctx.fillText(gameOverReason, w / 2, boxY + 62);
+
+    ctx.fillStyle = '#a0d8ef';
+    ctx.font = isNarrow ? '12px monospace' : '14px monospace';
+    ctx.fillText(`SECTOR: ${sector} | SCORE: ${score}`, w / 2, boxY + 94);
+    ctx.fillText(`BEST RECORD: ${highScore}`, w / 2, boxY + 116);
+
+    // One line that makes the next try feel winnable
+    ctx.fillStyle = '#ffaa3c';
+    ctx.font = isNarrow ? '11px sans-serif' : '12px sans-serif';
+    ctx.fillText('Tip: Dive past 210m to break torpedo homing lock', w / 2, boxY + 144);
+
+    ctx.fillStyle = '#40f2b3';
+    ctx.font = isNarrow ? 'bold 12px monospace' : 'bold 13px monospace';
+    ctx.fillText('tap or Space to retry', w / 2, boxY + 174);
+    ctx.restore();
+  }
+
+  // Tactical Hull Pips & Depth Status
+  ctx.save();
+  ctx.fillStyle = '#79f2d0';
+  ctx.font = isNarrow ? '9px monospace' : '11px monospace';
+  const hullPips = '■ '.repeat(Math.max(0, Math.ceil(player.hull))) + '□ '.repeat(Math.max(0, player.maxHull - Math.ceil(player.hull)));
+  ctx.fillText(`DEPTH: ${Math.round(player.z)}m | HULL: ${hullPips}| SECTOR: ${sector}`, leftMargin + 6, h - 12);
+  ctx.restore();
+
+  ctx.restore();
+}
+
+function loop(now) {
+  const dt = Math.min(0.08, (now - lastTime) * 0.001);
+  lastTime = now;
+
+  update(dt);
+  render();
+
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
