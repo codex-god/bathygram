@@ -43,13 +43,13 @@ html, body {
   text-shadow: 0 0 8px rgba(0, 240, 180, 0.45);
 }
 #title {
-  font-size: 15px;
+  font-size: 18px;
   font-weight: 800;
   letter-spacing: 2px;
   color: #40f2b3;
 }
 #status {
-  font-size: 12px;
+  font-size: 15px;
   letter-spacing: 1px;
   font-weight: 600;
   color: #a0d8ef;
@@ -61,7 +61,7 @@ html, body {
   text-overflow: ellipsis;
 }
 #score-box {
-  font-size: 13px;
+  font-size: 16px;
   font-weight: 700;
   letter-spacing: 1px;
   color: #5efcc4;
@@ -71,9 +71,9 @@ html, body {
   display: none;
 }
 @media (max-width: 600px) {
-  #title { font-size: 11px; letter-spacing: 1px; }
-  #status { font-size: 9px; letter-spacing: 0.5px; }
-  #score-box { font-size: 10px; }
+  #title { font-size: 14px; letter-spacing: 1px; }
+  #status { font-size: 12px; letter-spacing: 0.5px; }
+  #score-box { font-size: 13px; }
 }
 </style>
 </head>
@@ -356,6 +356,7 @@ function updateWaterfall(dt, pingGain, targetContact, torpActive) {
 // OCEAN ACOUSTIC RAY TRACER (UNESCO / Mackenzie sound speed equation)
 const SOFAR_AXIS = 220;
 const DEPTH_MAX = 420;
+const REFRACT_VIS = 22; // refraction drawn 22x stronger so the bending reads on screen
 
 function soundSpeed(z) {
   return 1500 + 16.2 * (Math.exp(-z / 65) - 1) + 0.016 * z;
@@ -552,7 +553,7 @@ function traceRays(startX, startZ, centerAngle, fanSpread, numRays, maxSteps = 1
       rx += Math.cos(rTheta) * ds;
       rz += Math.sin(rTheta) * ds;
 
-      rTheta += -(1 / c) * grad * Math.cos(rTheta) * ds;
+      rTheta += -(REFRACT_VIS / c) * grad * Math.cos(rTheta) * ds;
 
       if (rz <= 4) {
         rz = 4;
@@ -1068,6 +1069,37 @@ function render() {
 
   ctx.save();
   ctx.translate(leftMargin, 20);
+  ctx.beginPath();
+  ctx.rect(0, 0, viewW, viewH);
+  ctx.clip();
+
+  // Sea surface
+  ctx.strokeStyle = 'rgba(120, 220, 255, 0.55)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, 1);
+  ctx.lineTo(viewW, 1);
+  ctx.stroke();
+
+  // Shadow zone: below 210 m torpedoes lose their acoustic lock
+  const shadowTop = 210 * depthScale;
+  const shGrad = ctx.createLinearGradient(0, shadowTop, 0, viewH);
+  shGrad.addColorStop(0, 'rgba(90, 60, 200, 0.16)');
+  shGrad.addColorStop(1, 'rgba(40, 20, 120, 0.05)');
+  ctx.fillStyle = shGrad;
+  ctx.fillRect(0, shadowTop, viewW, viewH - shadowTop);
+  ctx.strokeStyle = 'rgba(170, 140, 255, 0.6)';
+  ctx.setLineDash([10, 6]);
+  ctx.beginPath();
+  ctx.moveTo(0, shadowTop);
+  ctx.lineTo(viewW, shadowTop);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = 'rgba(190, 170, 255, 0.85)';
+  ctx.font = isNarrow ? 'bold 14px monospace' : 'bold 16px monospace';
+  ctx.textAlign = 'right';
+  ctx.fillText('SHADOW ZONE  210 m: torpedoes lose lock', viewW - 10, shadowTop + 20);
+  ctx.textAlign = 'left';
 
   // Thermocline Layer
   const thermoclineTop = 85 * depthScale;
@@ -1175,7 +1207,7 @@ function render() {
 
     if (enemy.revealed > 0) {
       ctx.fillStyle = '#ff6b6b';
-      ctx.font = '9px monospace';
+      ctx.font = '12px monospace';
       ctx.textAlign = 'center';
       ctx.fillText('HOSTILE', 0, -12);
     }
@@ -1311,7 +1343,7 @@ function render() {
       // Telemetry readout
       const deg = Math.round((angle * 180) / Math.PI);
       const gPct = Math.round(player.gain * 100);
-      ctx.font = isNarrow ? '9px monospace' : '10px monospace';
+      ctx.font = isNarrow ? '12px monospace' : '13px monospace';
       ctx.textAlign = 'center';
       if (player.gain >= 0.72 && player.gain <= 0.88) {
         ctx.fillStyle = '#ffea00';
@@ -1322,7 +1354,7 @@ function render() {
       }
     } else if (state === 'play') {
       ctx.fillStyle = 'rgba(121, 242, 208, 0.75)';
-      ctx.font = isNarrow ? '9px monospace' : '10px monospace';
+      ctx.font = isNarrow ? '12px monospace' : '13px monospace';
       ctx.textAlign = 'center';
       ctx.fillText('HOLD: AIM & CHARGE', px, py + 24);
     }
@@ -1341,7 +1373,7 @@ function render() {
   ctx.strokeRect(0, 0, pW, viewH);
 
   ctx.fillStyle = '#79f2d0';
-  ctx.font = isNarrow ? '7px monospace' : '9px monospace';
+  ctx.font = isNarrow ? '10px monospace' : '12px monospace';
   ctx.fillText(isNarrow ? 'c(z)' : 'c(z) PROFILE', 3, 14);
 
   ctx.beginPath();
@@ -1388,7 +1420,7 @@ function render() {
   ctx.strokeRect(0, 0, wfW, wfH);
 
   ctx.fillStyle = '#79f2d0';
-  ctx.font = isNarrow ? '7px monospace' : '9px monospace';
+  ctx.font = isNarrow ? '10px monospace' : '12px monospace';
   ctx.fillText(isNarrow ? 'FFT' : 'FFT WATERFALL', 4, 14);
 
   const rowH = (wfH - 22) / WF_ROWS;
@@ -1407,7 +1439,7 @@ function render() {
   }
 
   ctx.fillStyle = 'rgba(121, 242, 208, 0.6)';
-  ctx.font = '8px monospace';
+  ctx.font = '11px monospace';
   ctx.fillText('0Hz', 2, wfH - 3);
   ctx.fillText('2k', wfW - 14, wfH - 3);
   ctx.restore();
@@ -1427,16 +1459,16 @@ function render() {
 
     // Title silhouette
     ctx.fillStyle = '#40f2b3';
-    ctx.font = isNarrow ? 'bold 24px monospace' : 'bold 36px monospace';
+    ctx.font = isNarrow ? 'bold 26px monospace' : 'bold 38px monospace';
     ctx.fillText('BATHYGRAM', w / 2, h / 2 - 20);
 
     // Crisp prompt: at most four words ("tap or Space"), drawn into the game
     ctx.fillStyle = '#ffffff';
-    ctx.font = isNarrow ? '14px monospace' : '16px monospace';
+    ctx.font = isNarrow ? '16px monospace' : '18px monospace';
     ctx.fillText('tap or Space', w / 2, h / 2 + 18);
 
     ctx.fillStyle = '#a0d8ef';
-    ctx.font = isNarrow ? '10px monospace' : '12px monospace';
+    ctx.font = isNarrow ? '13px monospace' : '14px monospace';
     ctx.fillText('Acoustic Sonar Duel', w / 2, h / 2 + 42);
     ctx.restore();
   } else if (state === 'gameover') {
@@ -1453,25 +1485,25 @@ function render() {
 
     ctx.textAlign = 'center';
     ctx.fillStyle = '#ff5252';
-    ctx.font = isNarrow ? 'bold 18px monospace' : 'bold 22px monospace';
+    ctx.font = isNarrow ? 'bold 20px monospace' : 'bold 24px monospace';
     ctx.fillText('MISSION FAILED', w / 2, boxY + 34);
 
     ctx.fillStyle = '#ffffff';
-    ctx.font = isNarrow ? '12px sans-serif' : '13px sans-serif';
+    ctx.font = isNarrow ? '14px sans-serif' : '15px sans-serif';
     ctx.fillText(gameOverReason, w / 2, boxY + 62);
 
     ctx.fillStyle = '#a0d8ef';
-    ctx.font = isNarrow ? '12px monospace' : '14px monospace';
+    ctx.font = isNarrow ? '14px monospace' : '16px monospace';
     ctx.fillText(`SECTOR: ${sector} | SCORE: ${score}`, w / 2, boxY + 94);
     ctx.fillText(`BEST RECORD: ${highScore}`, w / 2, boxY + 116);
 
     // One line that makes the next try feel winnable
     ctx.fillStyle = '#ffaa3c';
-    ctx.font = isNarrow ? '11px sans-serif' : '12px sans-serif';
+    ctx.font = isNarrow ? '14px sans-serif' : '14px sans-serif';
     ctx.fillText('Tip: Dive past 210m to break torpedo homing lock', w / 2, boxY + 144);
 
     ctx.fillStyle = '#40f2b3';
-    ctx.font = isNarrow ? 'bold 12px monospace' : 'bold 13px monospace';
+    ctx.font = isNarrow ? 'bold 14px monospace' : 'bold 15px monospace';
     ctx.fillText('tap or Space to retry', w / 2, boxY + 174);
     ctx.restore();
   }
@@ -1479,7 +1511,7 @@ function render() {
   // Tactical Hull Pips & Depth Status
   ctx.save();
   ctx.fillStyle = '#79f2d0';
-  ctx.font = isNarrow ? '9px monospace' : '11px monospace';
+  ctx.font = isNarrow ? '12px monospace' : '14px monospace';
   const hullPips = '■ '.repeat(Math.max(0, Math.ceil(player.hull))) + '□ '.repeat(Math.max(0, player.maxHull - Math.ceil(player.hull)));
   ctx.fillText(`DEPTH: ${Math.round(player.z)}m | HULL: ${hullPips}| SECTOR: ${sector}`, leftMargin + 6, h - 12);
   ctx.restore();
