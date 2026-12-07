@@ -3,7 +3,7 @@
 A one-button submarine duel played with real ocean acoustics. Your sonar rays bend through the water, and the shadow zones they leave are where you hide and where the enemy hides.
 
 ## Track
-One-Button Wonder. Also under 100 KB (total size: 47804 bytes, README included) and fully offline.
+One-Button Wonder. Also under 100 KB (total size: 46481 bytes, README included) and fully offline.
 
 ## The one control
 Space, a left click or a screen tap. Nothing else is read.

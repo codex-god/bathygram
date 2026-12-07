@@ -515,7 +515,7 @@ function spawnSector(sec) {
       alive: true,
       revealed: 0,
       particleFilter: pf,
-      torpedoCooldown: 4.5 + Math.random() * 3.0,
+      torpedoCooldown: 2.0 + Math.random() * 1.5,
       shadowed: false
     });
   }
@@ -909,7 +909,7 @@ function update(dt) {
       enemy.torpedoCooldown = Math.max(3.5, 6.0 - sector * 0.4);
       const leadAngle = Math.atan2(player.z - enemy.z, player.x - enemy.x);
       launchTorpedo(enemy.x, enemy.z, leadAngle, false, player);
-      setTacticalStatus('WARNING: INCOMING ENEMY TORPEDO', 'HOSTILE TORPEDO!');
+      setTacticalStatus('INCOMING TORPEDO: DIVE BELOW 210 m', 'TORPEDO! DIVE!');
     }
   }
 
@@ -1469,7 +1469,9 @@ function render() {
 
     ctx.fillStyle = '#a0d8ef';
     ctx.font = isNarrow ? '13px monospace' : '14px monospace';
-    ctx.fillText('Acoustic Sonar Duel', w / 2, h / 2 + 42);
+    ctx.fillText('HOLD to aim and charge sonar. RELEASE to ping.', w / 2, h / 2 + 50);
+    ctx.fillText('Release in the GOLD band to fire a torpedo.', w / 2, h / 2 + 74);
+    ctx.fillText('Torpedo incoming? Aim down and dive below 210 m to vanish.', w / 2, h / 2 + 98);
     ctx.restore();
   } else if (state === 'gameover') {
     ctx.save();
